@@ -182,8 +182,9 @@ run_chain_with_pyproject() {
 # Drive the real `npm composition` block over a fixture diff.
 # $1 = fixture path, $2 = optional PR body, $3 = optional pyproject head dir
 # (the `pyproject head fetch` block's output; empty = no head files).
+# $4 = optional npm head dir (empty = no head files).
 #
-# Seeds ONLY the block's free inputs: $DIFF, $PR_BODY, $PYPROJECT_HEAD_DIR, and shims for the six
+# Seeds ONLY the block's free inputs: $DIFF, $PR_BODY, $PYPROJECT_HEAD_DIR, $NPM_HEAD_DIR, and shims for the six
 # helper functions the workflow step defines above the block. DEPS_TSV,
 # NPM_DEPS_TSV, CLEARED_NPM, CLEARED_ALL, BASE_UNSUPPORTED, UNSUPPORTED_PATHS,
 # EFFECTIVE_TOUCHED and ECO_HINT are all COMPUTED here — pre-seeding any of them
@@ -191,7 +192,7 @@ run_chain_with_pyproject() {
 # self-checking: a forgotten input aborts with `unbound variable` rather than
 # letting the case pass vacuously.
 run_npm_chain() {
-  local fixture="$1" pr_body="${2:-}" head_dir="${3:-}"
+  local fixture="$1" pr_body="${2:-}" head_dir="${3:-}" npm_head_dir="${4:-}"
   local block; block=$(extract_named_block "$WF" "npm composition")
   run bash -c "
     set -uo pipefail
@@ -204,6 +205,7 @@ run_npm_chain() {
     DIFF=\$(cat '$fixture')
     PR_BODY='$pr_body'
     PYPROJECT_HEAD_DIR='$head_dir'
+    NPM_HEAD_DIR='$npm_head_dir'
     $block
     printf 'DEPS=[%s]\n'  \"\$DEPS_TSV\"
     printf 'UNSUP=[%s]\n' \"\$UNSUPPORTED_PATHS\"
@@ -235,6 +237,7 @@ run_npm_chain_status() {
     DIFF=\$(cat '$fixture')
     PR_BODY=''
     PYPROJECT_HEAD_DIR=''
+    NPM_HEAD_DIR=''
     $block
     $guard
     printf 'GUARD=%s\nSTATUS<<<%s>>>\n' \"\$GUARD_TRIGGERED\" \"\$GUARD_STATUS_DESC\"
@@ -300,6 +303,58 @@ run_npm_chain_status() {
   "
   [ "$status" -eq 0 ]
   [ "$output" = "$(printf 'HEAD CONTENT\nSUB ABSENT\nLOCK ABSENT')" ]
+}
+
+@test "npm head fetch: fetches touched pnpm locks only, drops failed fetches" {
+  local block; block=$(extract_named_block "$WF" "npm head fetch")
+  [ -n "$block" ]
+  local diff
+  diff=$(printf '%s\n' \
+    'diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml' '--- a/pnpm-lock.yaml' '+++ b/pnpm-lock.yaml' \
+    'diff --git a/examples/C#/pnpm-lock.yaml b/examples/C#/pnpm-lock.yaml' '--- a/examples/C#/pnpm-lock.yaml' '+++ b/examples/C#/pnpm-lock.yaml' \
+    'diff --git a/sub/pnpm-lock.yaml b/sub/pnpm-lock.yaml' '--- a/sub/pnpm-lock.yaml' '+++ b/sub/pnpm-lock.yaml' \
+    'diff --git a/package-lock.json b/package-lock.json' '--- a/package-lock.json' '+++ b/package-lock.json' \
+    'diff --git a/pyproject.toml b/pyproject.toml' '--- a/pyproject.toml' '+++ b/pyproject.toml')
+  run bash -c "
+    set -euo pipefail
+    diff_touches_lockfile() { bash scripts/diff-touches-lockfile.sh \"\$@\"; }
+    gh() {
+      printf '%s\n' \"\$*\" >> '$BATS_TEST_TMPDIR/requests'
+      case \"\$*\" in
+        *'repos/o/r/contents/pnpm-lock.yaml?ref=abc123') echo 'HEAD CONTENT' ;;
+        *'repos/o/r/contents/examples/C%23/pnpm-lock.yaml?ref=abc123') echo 'NESTED CONTENT' ;;
+        *) return 1 ;;
+      esac
+    }
+    GH_REPO=o/r HEAD_SHA=abc123 RUNNER_TEMP='$BATS_TEST_TMPDIR'
+    DIFF='$diff'
+    $block
+    cat \"\$NPM_HEAD_DIR/pnpm-lock.yaml\"
+    cat \"\$NPM_HEAD_DIR/examples/C#/pnpm-lock.yaml\"
+    [ ! -e \"\$NPM_HEAD_DIR/sub/pnpm-lock.yaml\" ] && echo 'SUB ABSENT'
+    [ ! -e \"\$NPM_HEAD_DIR/package-lock.json\" ] && echo 'NPM LOCK ABSENT'
+    [ ! -e \"\$NPM_HEAD_DIR/pyproject.toml\" ] && echo 'PYPROJECT ABSENT'
+    cat '$BATS_TEST_TMPDIR/requests'
+  "
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '%s\n' 'HEAD CONTENT' 'NESTED CONTENT' 'SUB ABSENT' 'NPM LOCK ABSENT' 'PYPROJECT ABSENT' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/examples/C%23/pnpm-lock.yaml?ref=abc123' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/pnpm-lock.yaml?ref=abc123' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/sub/pnpm-lock.yaml?ref=abc123')" ]
+}
+
+@test "chain: split pnpm entry clears with the head lockfile" {
+  run_npm_chain tests/fixtures/npm-bump-extract/lock-split-added.diff "" "" \
+    tests/fixtures/npm-bump-extract/head/split-added
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"UNSUP=[]"* ]] || return 1
+  [[ "$output" == *"REJECTION=[]"* ]] || return 1
+}
+
+@test "chain: split pnpm entry without the head lockfile is still rejected" {
+  run_npm_chain tests/fixtures/npm-bump-extract/lock-split-added.diff
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'REJECTION=[`pnpm-lock.yaml: changed metadata for an unchanged package version under packages:'* ]] || return 1
 }
 
 @test "npm chain: clean bump produces tier-1 rows and clears its paths" {
@@ -455,6 +510,7 @@ run_sweep() {
   run bash -c "
     set -uo pipefail
     npm_bump_extract() { bash scripts/npm-bump-extract.sh \"\$@\"; }
+    NPM_HEAD_DIR=''
     DIFF=\$(cat '$fixture')
     OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/batch.json'
     OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/details'
@@ -520,6 +576,7 @@ run_sweep() {
   run bash -c "
     set -uo pipefail
     npm_bump_extract() { bash scripts/npm-bump-extract.sh \"\$@\"; }
+    NPM_HEAD_DIR=''
     DIFF=\$(cat '$NPMFX/real-lockfile-only.diff')
     OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/does-not-exist.json'
     OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/details'
@@ -588,6 +645,7 @@ run_sweep() {
   run bash -c "
     set -uo pipefail
     npm_bump_extract() { bash scripts/npm-bump-extract.sh \"\$@\"; }
+    NPM_HEAD_DIR=''
     DIFF=\$(cat '$NPMFX/real-lockfile-only.diff')
     OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/batch.json'
     OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/d2'
@@ -819,6 +877,7 @@ run_deprecated_section() {
   run bash -c "
     set -uo pipefail
     npm_bump_extract() { bash scripts/npm-bump-extract.sh \"\$@\"; }
+    NPM_HEAD_DIR=''
     DIFF=\$(cat '$fixture')
     $block
     printf 'SECTION<<%s>>\n' \"\$DEPRECATED_SECTION\"

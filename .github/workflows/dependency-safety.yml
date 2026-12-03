@@ -1506,6 +1506,7 @@ jobs:
           #
           # Input:  unified diff on stdin
           # Flag:   --mode=deps | --mode=lockfile-entries | --mode=cleared-paths | --mode=deprecated (exactly one)
+          #         --head-dir=DIR (optional; DIR/<path> is the PR-head lockfile)
           # Output (deps):             TSV <name>\t<version>\tnpm, sorted by name, deduped
           # Output (lockfile-entries): TSV <name>\t<version>\tnpm, sorted by name, deduped
           # Output (cleared-paths):    newline-delimited paths, sorted, deduped
@@ -1514,7 +1515,7 @@ jobs:
           #                            package key in the diff. The empty first field cannot
           #                            be forged: split_package_key rejects an empty name.
           # Exit:   0 on success (possibly zero rows)
-          #         2 on malformed input, missing --mode, repeated --mode, unknown argument
+          #         2 on malformed input, missing --mode, repeated flag, unknown argument
           #
           # Bash 3.2 compatible: no `declare -A`, no `mapfile`/`readarray`. Dedup uses a
           # newline-delimited string sentinel, matching scripts/extract-deps.sh.
@@ -1536,6 +1537,8 @@ jobs:
           SUPPORTED_LOCKFILE_VERSIONS=$'\n9.0\n'
 
           MODE=""
+          HEAD_DIR=""
+          head_dir_seen=0
           for arg in "$@"; do
             case "$arg" in
               --mode=deps|--mode=lockfile-entries|--mode=cleared-paths|--mode=deprecated)
@@ -1544,6 +1547,14 @@ jobs:
                   exit 2
                 fi
                 MODE="${arg#--mode=}"
+                ;;
+              --head-dir=*)
+                if [ "$head_dir_seen" -eq 1 ]; then
+                  echo "npm-bump-extract.sh: --head-dir specified more than once" >&2
+                  exit 2
+                fi
+                head_dir_seen=1
+                HEAD_DIR="${arg#--head-dir=}"
                 ;;
               *)
                 echo "npm-bump-extract.sh: unknown argument: $arg" >&2
@@ -1628,8 +1639,12 @@ jobs:
             current_section="$1"
             current_disposition=$(section_disposition "$1")
             seen_column0=1
-            tier2_old_changed=0
-            tier2_new_changed=0
+            reset_tier2_changes
+          }
+
+          reset_tier2_changes() {
+            tier2_old_changed=0; tier2_new_changed=0
+            old_proven=0; new_proven=0
           }
 
           # base_version <version-string> — strip pnpm's peer-dependency suffix.
@@ -1893,6 +1908,33 @@ jobs:
           }
 
           # --- Pass 1: lockfile ---
+
+          # Check both context anchors and the unchanged lines strictly between them.
+          # Pass anchor text via the environment so awk compares literal backslashes.
+          head_has_hunk_boundary() {
+            local head_file="$1" previous_start="$2" previous_count="$3" next_start="$4"
+            LC_ALL=C PREVIOUS_ANCHOR="$5" NEXT_ANCHOR="$6" awk \
+              -v start="$previous_start" -v count="$previous_count" -v next_start="$next_start" '
+              BEGIN {
+                previous_end = start + count - 1
+                if (start < 1 || count < 1 || next_start <= previous_end) exit
+              }
+              NR >= previous_end {
+                sub(/\r$/, "")
+                if (index($0, "\r")) exit
+                if (NR == previous_end) {
+                  if ("_" $0 != "_" ENVIRON["PREVIOUS_ANCHOR"]) exit
+                } else if (NR == next_start) {
+                  matched = ("_" $0 == "_" ENVIRON["NEXT_ANCHOR"])
+                  exit
+                } else if ($0 != "" && $0 !~ /^    /) {
+                  exit
+                }
+              }
+              END { exit !matched }
+            ' 2>/dev/null < "$head_file"
+          }
+
           pass1_lock() {
             local line kind path
             local in_lock=0
@@ -1903,9 +1945,24 @@ jobs:
             local declared=""
             local entry_name="" minus_ver="" plus_ver="" spec_changed=0
             local tier2_old_changed=0 tier2_new_changed=0
+            # Changed-key flags keep legacy parser behavior. Proven flags can extend
+            # that evidence across a verified boundary and are cleared independently.
+            local old_proven=0 new_proven=0
             local tier2_new_owner=""
+            local shallow_line_re='^([ +-]) {0,3}[^ #]'
+            local hunk_range_re='^@@ -[0-9]+(,[0-9]+)? \+([0-9]+)(,([0-9]+))? @@($|[[:space:]])'
+            local head_index="" head_blob="" head_file
+            local seen_hunk=0 hunk_start="" hunk_count="" last_body_line="" hunk_has_cr=0
+            local previous_start previous_count previous_last
+            local carry_old=0 carry_new=0
             while IFS= read -r line; do
               line="${line%$'\r'}"
+              if [[ "$line" =~ ^diff[[:space:]]--git[[:space:]] ]]; then
+                head_index=""; head_blob=""
+                seen_hunk=0; hunk_start=""; hunk_count=""; last_body_line=""; hunk_has_cr=0
+                carry_old=0; carry_new=0
+                old_proven=0; new_proven=0
+              fi
               if [[ "$line" =~ ^diff[[:space:]]--git[[:space:]]a/([^[:space:]]+)[[:space:]]b/([^[:space:]]+) ]]; then
                 path="${BASH_REMATCH[2]}"
                 kind=$(classify_path "$path")
@@ -1925,25 +1982,6 @@ jobs:
                 continue
               fi
               [ "$in_lock" -eq 1 ] || continue
-              [[ "$line" == +++* ]] && continue
-              [[ "$line" == ---[[:space:]]* ]] && continue
-
-              # A lone CR is a YAML line break, so one changed diff line could carry a
-              # second key this parser never examined. Only the trailing CR stripped above
-              # is a line ending.
-              if [[ "$line" == [+-]*$'\r'* ]]; then
-                disqualify_lock "changed line contains a carriage return: ${line}"
-                continue
-              fi
-
-              # A document separator means sections may repeat, which the completeness
-              # reasoning does not cover. Distinguished from the diff's own file header
-              # (`--- a/path`), which always carries a path after the marker.
-              if [[ "$line" =~ ^[+\ -]---$ ]]; then
-                disqualify_lock "multi-document lockfile is not supported"
-                continue
-              fi
-
               # Hunk header seeds the section. git's function-context heuristic reports
               # the nearest column-0 line, which for pnpm-lock.yaml is a section name.
               # Verified across 1004 hunk headers in three real Dependabot PRs.
@@ -1966,6 +2004,23 @@ jobs:
                   section="${BASH_REMATCH[1]}"
                   section="${section%%[[:space:]]*}"
                 fi
+                carry_old=0; carry_new=0
+                if [ -n "$HEAD_DIR" ]; then
+                  seen_hunk=1
+                  previous_start="$hunk_start"; previous_count="$hunk_count"; previous_last="$last_body_line"
+                  hunk_start=""; hunk_count=""
+                  if [[ "$line" =~ $hunk_range_re ]]; then
+                    hunk_start="${BASH_REMATCH[2]}"
+                    hunk_count="${BASH_REMATCH[4]:-1}"
+                  fi
+                  # The next line must supply the second anchor before either flag is restored.
+                  if [ -n "$head_index" ] && [ -n "$previous_start" ] && [ -n "$hunk_start" ] \
+                     && [[ "$hunk_count" == *[1-9]* && "$previous_last" == ' '* ]] \
+                     && [ -n "$section" ] && [ "$section" = "$current_section" ] && [ "$hunk_has_cr" -eq 0 ]; then
+                    carry_old="$old_proven"; carry_new="$new_proven"
+                  fi
+                  last_body_line=""; hunk_has_cr=0
+                fi
                 if [ -n "$section" ]; then
                   set_section "$section"
                 elif [ "$seen_column0" -eq 0 ]; then
@@ -1974,6 +2029,53 @@ jobs:
                   # anchors the section state, so nothing can be proven.
                   disqualify_lock "hunk header carries no section context"
                 fi
+                old_proven=0; new_proven=0
+                continue
+              fi
+
+              if [ -n "$HEAD_DIR" ]; then
+                if [ "$seen_hunk" -eq 0 ] && [[ "$line" =~ ^index[[:space:]][0-9a-f]+\.\.([0-9a-f]{7,})([[:space:]]|$) ]]; then
+                  head_index="${BASH_REMATCH[1]}"
+                fi
+                if [ "$carry_old" -eq 1 ] || [ "$carry_new" -eq 1 ]; then
+                  head_file="$HEAD_DIR/$lock_path"
+                  # Hash each file on its first candidate boundary, including failed reads.
+                  if [ -z "$head_blob" ]; then
+                    if ! { [ -f "$head_file" ] && head_blob=$(git hash-object --no-filters -- "$head_file" 2>/dev/null); }; then
+                      head_blob=invalid
+                    fi
+                  fi
+                  if [[ "$head_blob" == "$head_index"* && "$line" == ' '* ]] \
+                     && head_has_hunk_boundary "$head_file" "$previous_start" "$previous_count" \
+                          "$hunk_start" "${previous_last# }" "${line# }"; then
+                    old_proven="$carry_old"; new_proven="$carry_new"
+                  fi
+                  carry_old=0; carry_new=0
+                fi
+                if [[ "$line" == ' '*$'\r'* ]]; then
+                  # A context line can hide a YAML line break just as a changed line can.
+                  hunk_has_cr=1
+                  old_proven=0; new_proven=0
+                fi
+                last_body_line="$line"
+              fi
+
+              [[ "$line" == +++* ]] && continue
+              [[ "$line" == ---[[:space:]]* ]] && continue
+
+              # A lone CR is a YAML line break, so one changed diff line could carry a
+              # second key this parser never examined. Only the trailing CR stripped above
+              # is a line ending.
+              if [[ "$line" == [+-]*$'\r'* ]]; then
+                disqualify_lock "changed line contains a carriage return: ${line}"
+                continue
+              fi
+
+              # A document separator means sections may repeat, which the completeness
+              # reasoning does not cover. Distinguished from the diff's own file header
+              # (`--- a/path`), which always carries a path after the marker.
+              if [[ "$line" =~ ^[+\ -]---$ ]]; then
+                disqualify_lock "multi-document lockfile is not supported"
                 continue
               fi
 
@@ -2045,9 +2147,9 @@ jobs:
                 # metadata after its `+` key, so a single last-key side is too strict.
                 if [[ "$line" =~ ^([+\ -])\ \ \'?([^\'[:space:]]+)\'?:[[:space:]]*$ ]]; then
                   case "${BASH_REMATCH[1]}" in
-                    -) tier2_old_changed=1 ;;
-                    +) tier2_new_changed=1 ;;
-                    *) tier2_old_changed=0; tier2_new_changed=0 ;;
+                    -) tier2_old_changed=1; old_proven=1 ;;
+                    +) tier2_new_changed=1; new_proven=1 ;;
+                    *) reset_tier2_changes ;;
                   esac
                   if [ "${BASH_REMATCH[1]}" != "-" ]; then
                     if split_package_key "${BASH_REMATCH[2]}"; then
@@ -2065,6 +2167,16 @@ jobs:
                   fi
                   continue
                 fi
+                # After the diff marker, fewer than four spaces can introduce a
+                # package or section. An unrecognized key (e.g. one with a trailing
+                # comment) ends ownership proof on each side where the line appears.
+                if [[ "$line" =~ $shallow_line_re ]]; then
+                  case "${BASH_REMATCH[1]}" in
+                    -) old_proven=0 ;;
+                    +) new_proven=0 ;;
+                    *) old_proven=0; new_proven=0 ;;
+                  esac
+                fi
                 # A deprecated: line does not move the tarball, so it is exempt under any
                 # key. Safe because a changed resolution is its own changed line, which
                 # still disqualifies below. Exactly 4 spaces: a peer dependency named
@@ -2079,8 +2191,8 @@ jobs:
                 # key on the same side changed. Under a CONTEXT key it means the version
                 # did not move but its tarball did. Fail closed.
                 if [[ "$line" =~ ^([+-]) ]]; then
-                  if { [ "${BASH_REMATCH[1]}" = "-" ] && [ "$tier2_old_changed" -eq 0 ]; } \
-                     || { [ "${BASH_REMATCH[1]}" = "+" ] && [ "$tier2_new_changed" -eq 0 ]; }; then
+                  if { [ "${BASH_REMATCH[1]}" = "-" ] && [ "$tier2_old_changed" -eq 0 ] && [ "$old_proven" -eq 0 ]; } \
+                     || { [ "${BASH_REMATCH[1]}" = "+" ] && [ "$tier2_new_changed" -eq 0 ] && [ "$new_proven" -eq 0 ]; }; then
                     disqualify_lock "changed metadata for an unchanged package version under packages:: ${line}"
                   fi
                 fi
@@ -2972,12 +3084,30 @@ jobs:
           done <<< "$(printf '%s' "$DIFF" | diff_touches_lockfile 2>/dev/null | grep -E '(^|/)pyproject\.toml$' || true)"
           # --- END pyproject head fetch ---
 
+          # --- BEGIN npm head fetch ---
+          # npm_bump_extract keeps package ownership across a hunk boundary only
+          # when the PR-head copy of the lockfile proves no other package starts
+          # in between: gh pr diff has only 3 context lines, so git can split one
+          # entry across hunks. A failed fetch leaves the file absent, so that
+          # lockfile falls back to fail-closed parsing.
+          NPM_HEAD_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/npm-head.XXXXXX")
+          while IFS= read -r npm_lock_path; do
+            [ -z "$npm_lock_path" ] && continue
+            mkdir -p "$NPM_HEAD_DIR/$(dirname "$npm_lock_path")"
+            encoded_path=$(jq -rn --arg path "$npm_lock_path" '$path | split("/") | map(@uri) | join("/")')
+            gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/${GH_REPO}/contents/${encoded_path}?ref=${HEAD_SHA}" \
+              > "$NPM_HEAD_DIR/$npm_lock_path" 2>/dev/null \
+              || rm -f "$NPM_HEAD_DIR/$npm_lock_path"
+          done <<< "$(printf '%s' "$DIFF" | diff_touches_lockfile 2>/dev/null | grep -E '(^|/)pnpm-lock\.yaml$' || true)"
+          # --- END npm head fetch ---
+
           # --- Extract dependencies via standalone script (Task 8) ---
           # Layer 1: extract deps from supported file shapes.
           # --- BEGIN npm composition ---
           EXTRACTED=$(echo "$DIFF" | extract_deps)
           PYPROJECT_DEPS=$(printf '%s' "$DIFF" | pyproject_bump_extract --mode=deps --head-dir="$PYPROJECT_HEAD_DIR" 2>/dev/null || true)
-          NPM_DEPS_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deps 2>/dev/null || true)
+          NPM_DEPS_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deps --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           DEPS_TSV=$(printf '%s\n%s\n%s\n' "$EXTRACTED" "$PYPROJECT_DEPS" "$NPM_DEPS_TSV" | sed '/^$/d' | sort -u)
 
           # --- Compute touched paths and unsupported subset ONCE, up front. ---
@@ -2996,7 +3126,7 @@ jobs:
           # workflow command. The first reason goes in the PR comment as inline code
           # with backticks removed, which keeps PR-supplied text inert.
           npm_reasons_file=$(mktemp "${RUNNER_TEMP:-/tmp}/npm-reasons.XXXXXX")
-          CLEARED_NPM=$(printf '%s' "$DIFF" | npm_bump_extract --mode=cleared-paths 2>"$npm_reasons_file" || true)
+          CLEARED_NPM=$(printf '%s' "$DIFF" | npm_bump_extract --mode=cleared-paths --head-dir="$NPM_HEAD_DIR" 2>"$npm_reasons_file" || true)
           NPM_REJECTION=""
           # The first diagnostic before display formatting, for the Layer 3 guard
           # to match a touched path against. Never printed: it is PR-supplied text.
@@ -3444,7 +3574,7 @@ jobs:
           # signal means the sweep was incomplete and must fail closed rather
           # than report a partial result as complete.
           TIER2_SECTION=""
-          TIER2_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=lockfile-entries 2>/dev/null || true)
+          TIER2_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=lockfile-entries --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           # `printf '%s\n'`, not `printf '%s'`: command substitution strips the
           # trailing newline, and `wc -l` counts newlines. Without the added
           # terminator every count is short by one — a single-entry sweep
@@ -3611,7 +3741,7 @@ jobs:
           # names come from the PR's lockfile, so backticks are removed to keep them
           # inside their inline code.
           DEPRECATED_SECTION=""
-          DEPRECATED_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deprecated 2>/dev/null || true)
+          DEPRECATED_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deprecated --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           if [ -n "$DEPRECATED_TSV" ]; then
             DEPRECATED_LIST=$(printf '%s\n' "$DEPRECATED_TSV" | awk -F'\t' '$1 != "" { gsub(/`/, "", $1); gsub(/`/, "", $2); printf "- `%s@%s`\n", $1, $2 }')
             DEPRECATED_HIDDEN=$(printf '%s\n' "$DEPRECATED_TSV" | awk -F'\t' '$1 == "" { print $2 }')

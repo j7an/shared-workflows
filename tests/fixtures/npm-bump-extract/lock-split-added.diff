@@ -1,0 +1,24 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 06dc3d0..a679f15 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -2,8 +2,8 @@ lockfileVersion: '9.0'
+ 
+ packages:
+ 
+-  openai@7.19.0:
+-    resolution: {integrity: sha512-OLD==}
++  openai@7.59.0:
++    resolution: {integrity: sha512-NEW==}
+     engines: {node: '>=22.0.0'}
+     peerDependencies:
+       alpha: '*'
+@@ -16,6 +16,8 @@ packages:
+         optional: true
+       gamma:
+         optional: true
++      google-auth-library:
++        optional: true
+ 
+ snapshots:
+ 

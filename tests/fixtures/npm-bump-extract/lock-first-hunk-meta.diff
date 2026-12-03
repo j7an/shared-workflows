@@ -1,0 +1,13 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 1a5d0cc..30b3a8a 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -16,6 +16,8 @@ packages:
+         optional: true
+       gamma:
+         optional: true
++      some-peer:
++        optional: true
+ 
+ snapshots:
+ 

@@ -339,3 +339,320 @@ assert_disqualified() {
   run_fixture cleared-paths "$BATS_TEST_TMPDIR/crlf.diff"
   [ "$output" = "pnpm-lock.yaml" ]
 }
+
+# --- --head-dir: entries split across hunks ---------------------------------
+
+NBX=tests/fixtures/npm-bump-extract
+SPLIT_REASON="changed metadata for an unchanged package version under packages:"
+
+# run_head <mode> <fixture> <head-dir>
+run_head() {
+  run bash scripts/npm-bump-extract.sh "--mode=$1" "--head-dir=$3" < "$2"
+}
+
+# with_head_blob <diff> <head-file> — print the diff with its index line's
+# new-side id replaced by the head file's blob id, as git would have written
+# it. For cases that alter a head file and must still pass the identity check.
+with_head_blob() {
+  local id; id=$(git hash-object --no-filters "$2" | cut -c1-7)
+  sed -E "s/^(index [0-9a-f]+\.\.)[0-9a-f]+/\1$id/" "$1"
+}
+
+@test "--head-dir: split entry with added lines clears in every lockfile mode" {
+  run_head cleared-paths "$NBX/lock-split-added.diff" "$NBX/head/split-added"
+  [ "$status" -eq 0 ]
+  [ "$output" = "pnpm-lock.yaml" ]
+  run_head lockfile-entries "$NBX/lock-split-added.diff" "$NBX/head/split-added"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'openai\t7.59.0\tnpm')" ]
+  for mode in deps deprecated; do
+    run_head "$mode" "$NBX/lock-split-added.diff" "$NBX/head/split-added"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
+}
+
+@test "split entry without --head-dir is still rejected" {
+  run_fixture cleared-paths "$NBX/lock-split-added.diff"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: split entry with removed lines clears" {
+  run_head cleared-paths "$NBX/lock-split-removed.diff" "$NBX/head/split-removed"
+  [ "$status" -eq 0 ]
+  [ "$output" = "pnpm-lock.yaml" ]
+}
+
+@test "--head-dir: another package key in the gap is still rejected" {
+  run_head cleared-paths "$NBX/lock-split-gap-key.diff" "$NBX/head/split-gap-key"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "a context package key resets both sides after a version bump" {
+  local d="$BATS_TEST_TMPDIR" diff invocation
+  local args=(--mode=cleared-paths)
+  mkdir "$d/base" "$d/head"
+  cat > "$d/base/pnpm-lock.yaml" <<'LOCK'
+lockfileVersion: '9.0'
+
+packages:
+
+  aaa@1.0.0:
+    resolution: {integrity: sha512-AAA}
+
+  bbb@2.0.0:
+    resolution: {integrity: sha512-BBB}
+LOCK
+  sed -e 's/aaa@1\.0\.0:/aaa@1.1.0:/' -e 's/sha512-AAA/sha512-CCC/' \
+      -e 's/{integrity: sha512-BBB}/{ integrity: sha512-BBB }/' "$d/base/pnpm-lock.yaml" > "$d/head/pnpm-lock.yaml"
+  run git -C "$d" diff --no-index --no-color -U3 -- base/pnpm-lock.yaml head/pnpm-lock.yaml
+  [ "$status" -eq 1 ] || return 1
+  diff="$output"
+  for invocation in default with-head; do
+    if [ "$invocation" = with-head ]; then args+=("--head-dir=$d"); fi
+    run --separate-stderr bash scripts/npm-bump-extract.sh "${args[@]}" <<< "$diff"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: -    resolution: {integrity: sha512-BBB}" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: +    resolution: { integrity: sha512-BBB }" ]] || return 1
+  done
+}
+
+@test "--head-dir: a commented package key in context ends proof on both sides" {
+  local d="$BATS_TEST_TMPDIR" change
+  for change in added removed; do
+    # The next package starts in the first hunk, before the unchanged gap.
+    sed 's/^    engines: .*/  example@1.0.0: # compatibility note/' \
+      "$NBX/head/split-$change/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+    sed 's/^     engines: .*/   example@1.0.0: # compatibility note/' \
+      "$NBX/lock-split-$change.diff" > "$d/body.diff"
+    with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/commented.diff"
+    run_head cleared-paths "$d/commented.diff" "$d"
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"$SPLIT_REASON"*"google-auth-library:"* ]] || return 1
+    ! grep -qx 'pnpm-lock.yaml' <<< "$output" || return 1
+  done
+}
+
+@test "--head-dir: an edited annotated package key ends proof only on its side" {
+  local d="$BATS_TEST_TMPDIR" key='  example@1.0.0: # compatibility note'
+  local side marker value
+  mkdir "$d/base" "$d/head"
+  sed '/^snapshots:/,$d' "$NBX/head/split-added/pnpm-lock.yaml" > "$d/packages"
+  for side in base head; do
+    sed 's/openai@7\.59\.0:/openai@7.19.0:/' "$d/packages" > "$d/base/pnpm-lock.yaml"
+    cp "$d/packages" "$d/head/pnpm-lock.yaml"
+    # Only one side starts a new package. On the other, dev belongs to openai.
+    printf '%s\n' "$key" >> "$d/$side/pnpm-lock.yaml"
+    printf '\n    dev: true\n' >> "$d/base/pnpm-lock.yaml"
+    printf '\n    dev: false\n' >> "$d/head/pnpm-lock.yaml"
+    run git -C "$d" diff --no-index --no-color -U3 -- base/pnpm-lock.yaml head/pnpm-lock.yaml
+    [ "$status" -eq 1 ] || return 1
+    run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d" <<< "$output"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    case "$side" in
+      base) marker=-; value=true ;;
+      head) marker=+; value=false ;;
+    esac
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: $marker$key" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: ${marker}    dev: $value" ]] || return 1
+  done
+}
+
+@test "--head-dir: a diff anchor that does not match the head file is still rejected" {
+  # Head file and index id stay fixed, so the identity check passes; only the
+  # anchor comparison can reject. Each anchor is varied on its own.
+  local d="$BATS_TEST_TMPDIR/anchor"
+  mkdir -p "$d"
+  # First body line of the second hunk.
+  awk '/^@@/{n++; print; next} n==2 && !done {print " # not the head line"; done=1; next} {print}' \
+    "$NBX/lock-split-added.diff" > "$d/first.diff"
+  # Last body line of the first hunk.
+  awk '{l[NR]=$0} /^@@/{h[++n]=NR} END{for(i=1;i<=NR;i++) print (i==h[2]-1 ? " # not the head line" : l[i])}' \
+    "$NBX/lock-split-added.diff" > "$d/last.diff"
+  for variant in first last; do
+    ! cmp -s "$d/$variant.diff" "$NBX/lock-split-added.diff"
+    run_head cleared-paths "$d/$variant.diff" "$NBX/head/split-added"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$SPLIT_REASON"* ]]
+    ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+  done
+}
+
+@test "--head-dir: first hunk of a file under a hidden unchanged key is still rejected" {
+  run_head cleared-paths "$NBX/lock-first-hunk-meta.diff" "$NBX/head/first-hunk-meta"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir specified twice exits 2" {
+  run bash -c 'printf "" | bash scripts/npm-bump-extract.sh --mode=deps --head-dir=a --head-dir=b'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"npm-bump-extract.sh: --head-dir specified more than once"* ]]
+}
+
+@test "--head-dir: directory without the lockfile leaves the split rejected" {
+  run_head cleared-paths "$NBX/lock-split-added.diff" "$BATS_TEST_TMPDIR"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: CRLF head lockfile still clears the split entry" {
+  # A CRLF lockfile's diff carries the CRs too and names the CRLF blob.
+  local d="$BATS_TEST_TMPDIR/crlf"
+  mkdir -p "$d"
+  sed $'s/$/\r/' "$NBX/head/split-added/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+  sed $'s/$/\r/' "$NBX/lock-split-added.diff" > "$d/body.diff"
+  with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/crlf.diff"
+  run_head cleared-paths "$d/crlf.diff" "$d"
+  [ "$status" -eq 0 ]
+  [ "$output" = "pnpm-lock.yaml" ]
+}
+
+@test "--head-dir: stale head whose anchors match but whose gap hides a package key is still rejected" {
+  # The true head has bbb's key in the gap. This stale copy swaps that key for
+  # an indented line, so both anchors match and its gap looks clean; only the
+  # blob identity shows it is not the diff's new side.
+  local d="$BATS_TEST_TMPDIR/stale"
+  mkdir -p "$d"
+  sed 's/^  bbb@2\.0\.0:$/    hasBin: true/' "$NBX/head/split-gap-key/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+  ! cmp -s "$d/pnpm-lock.yaml" "$NBX/head/split-gap-key/pnpm-lock.yaml"
+  run_head cleared-paths "$NBX/lock-split-gap-key.diff" "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: gap line with an embedded carriage return is still rejected" {
+  # First hidden line after the first hunk: new-side start + count.
+  local d="$BATS_TEST_TMPDIR/crgap" gap
+  mkdir -p "$d"
+  gap=$(awk '/^@@/{split($3,a,/[+,]/); print a[2]+a[3]; exit}' "$NBX/lock-split-added.diff")
+  awk -v n="$gap" 'NR==n{printf "%s\r  evil@1.0.0:\n", $0; next} {print}' \
+    "$NBX/head/split-added/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+  with_head_blob "$NBX/lock-split-added.diff" "$d/pnpm-lock.yaml" > "$d/cr.diff"
+  run_head cleared-paths "$d/cr.diff" "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: context line with an embedded carriage return is still rejected" {
+  # The engines line is context in the first hunk and is not an anchor. The CR
+  # goes into both the head file and the diff, so identity and anchors hold.
+  local d="$BATS_TEST_TMPDIR/crctx"
+  mkdir -p "$d"
+  awk '/^    engines: \{node: .>=22/{printf "%s\r  evil@1.0.0:\n", $0; next} {print}' \
+    "$NBX/head/split-added/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+  awk '/^     engines: \{node: .>=22/{printf "%s\r  evil@1.0.0:\n", $0; next} {print}' \
+    "$NBX/lock-split-added.diff" > "$d/body.diff"
+  [ "$(grep -c $'\r' "$d/pnpm-lock.yaml")" -eq 1 ]
+  [ "$(grep -c $'\r' "$d/body.diff")" -eq 1 ]
+  with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/cr.diff"
+  run_head cleared-paths "$d/cr.diff" "$d"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: a context CR in the second hunk clears restored proof" {
+  local d="$BATS_TEST_TMPDIR" change marker
+  # gamma is inside hunk 2, after its first anchor and before the changed lines.
+  for change in added removed; do
+    sed $'s/ gamma:$/ gamma:\r      # note/' "$NBX/head/split-$change/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+    sed $'s/ gamma:$/ gamma:\r      # note/' "$NBX/lock-split-$change.diff" > "$d/body.diff"
+    with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/cr.diff"
+    run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d" < "$d/cr.diff"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    case "$change" in
+      added) marker=+ ;;
+      removed) marker=- ;;
+    esac
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: ${marker}      google-auth-library:" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: ${marker}        optional: true" ]] || return 1
+  done
+}
+
+@test "--head-dir: a restored flag does not survive a later sectionless header" {
+  # Hunk 2 is a proven carry-over. Hunk 3's header names no section and its
+  # gap hides bbb's key: the flag restored for hunk 2 must not reach hunk 3.
+  awk '/^@@/{n++; if (n==3) sub(/ packages:$/, "")} {print}' \
+    "$NBX/lock-split-three.diff" > "$BATS_TEST_TMPDIR/three.diff"
+  ! cmp -s "$BATS_TEST_TMPDIR/three.diff" "$NBX/lock-split-three.diff"
+  run_head cleared-paths "$BATS_TEST_TMPDIR/three.diff" "$NBX/head/split-three"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$SPLIT_REASON"*"some-peer:"* ]]
+  [[ "$output" != *"google-auth-library"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "--head-dir: a flag inherited through a sectionless header is not restored later" {
+  # Hunk 1 changes aaa's key. Hunk 2's header names no section and its gap
+  # hides bbb's key, so today's parser carries aaa's flag into bbb's entry.
+  # Hunk 3 is named and its gap passes every check, but the flag it would
+  # restore was never proven for bbb. The result must equal today's.
+  awk '/^@@/{n++; if (n==2) sub(/ packages:$/, "")} {print}' \
+    "$NBX/lock-split-inherited.diff" > "$BATS_TEST_TMPDIR/inherited.diff"
+  ! cmp -s "$BATS_TEST_TMPDIR/inherited.diff" "$NBX/lock-split-inherited.diff"
+  run_fixture cleared-paths "$BATS_TEST_TMPDIR/inherited.diff"
+  local today="$output"
+  run_head cleared-paths "$BATS_TEST_TMPDIR/inherited.diff" "$NBX/head/split-inherited"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$today" ]
+  [[ "$output" == *"$SPLIT_REASON"*"peer-two:"* ]]
+  [[ "$output" != *"peer-one:"* ]]
+  ! grep -qx 'pnpm-lock.yaml' <<< "$output"
+}
+
+@test "sectionless hunk header keeps its existing result without --head-dir" {
+  # Today a header that names no section leaves the flags as they were, so
+  # this diff is cleared. The carry-over must not change that branch.
+  awk '/^@@/{n++; if (n==2) sub(/ packages:$/, "")} {print}' \
+    "$NBX/lock-split-added.diff" > "$BATS_TEST_TMPDIR/sectionless.diff"
+  run_fixture cleared-paths "$BATS_TEST_TMPDIR/sectionless.diff"
+  [ "$status" -eq 0 ]
+  [ "$output" = "pnpm-lock.yaml" ]
+}
+
+@test "--head-dir: newly cleared split reports a hidden-owner deprecated line as unnamed" {
+  run_head cleared-paths "$NBX/lock-split-deprecated.diff" "$NBX/head/split-deprecated"
+  [ "$status" -eq 0 ]
+  [ "$output" = "pnpm-lock.yaml" ]
+  run_head deprecated "$NBX/lock-split-deprecated.diff" "$NBX/head/split-deprecated"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '\t1')" ]
+}
+
+@test "--head-dir: each lockfile verifies its own head before carrying proof" {
+  local d="$BATS_TEST_TMPDIR"
+  mkdir -p "$d/head/sub"
+  cp "$NBX/head/split-added/pnpm-lock.yaml" "$d/head/pnpm-lock.yaml"
+  cp "$NBX/head/split-removed/pnpm-lock.yaml" "$d/head/sub/pnpm-lock.yaml"
+  cp "$NBX/lock-split-added.diff" "$d/two.diff"
+  sed 's|/pnpm-lock.yaml|/sub/pnpm-lock.yaml|g' "$NBX/lock-split-removed.diff" >> "$d/two.diff"
+
+  # Both files have two hunks and distinct expected blobs. The root file
+  # populates the hash cache before the parser reaches the nested file.
+  run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d/head" < "$d/two.diff"
+  [ "$status" -eq 0 ] || return 1
+  [ -z "$stderr" ] || return 1
+  grep -Fxq 'sub/pnpm-lock.yaml' <<< "$output" || return 1
+
+  # Only the nested file's identity changes. Its anchors and gap still match.
+  printf '\n# stale copy\n' >> "$d/head/sub/pnpm-lock.yaml"
+  run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d/head" < "$d/two.diff"
+  [ "$status" -eq 0 ] || return 1
+  [ -z "$output" ] || return 1
+  [[ "$stderr" == *"sub/pnpm-lock.yaml: $SPLIT_REASON"* ]] || return 1
+}

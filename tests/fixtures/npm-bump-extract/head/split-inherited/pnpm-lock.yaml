@@ -1,0 +1,39 @@
+lockfileVersion: '9.0'
+
+packages:
+
+  aaa@1.1.0:
+    resolution: {integrity: sha512-NEW==}
+    engines: {node: '>=18.0.0'}
+    hasBin: true
+
+  bbb@2.0.0:
+    resolution: {integrity: sha512-SAME==}
+    engines: {node: '>=18.0.0'}
+    peerDependencies:
+      alpha: '*'
+      beta: '*'
+      gamma: '*'
+    peerDependenciesMeta:
+      alpha:
+        optional: true
+      beta:
+        optional: true
+      gamma:
+        optional: true
+      peer-one:
+        optional: true
+      unchanged-0:
+        optional: true
+      unchanged-1:
+        optional: true
+      unchanged-2:
+        optional: true
+      unchanged-3:
+        optional: true
+      peer-two:
+        optional: true
+
+snapshots:
+
+  placeholder@1.0.0: {}

@@ -1,0 +1,24 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 7d47b3b..3335b4e 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -2,8 +2,8 @@ lockfileVersion: '9.0'
+ 
+ packages:
+ 
+-  aaa@1.0.0:
+-    resolution: {integrity: sha512-OLD==}
++  aaa@1.1.0:
++    resolution: {integrity: sha512-NEW==}
+     engines: {node: '>=18.0.0'}
+     hasBin: true
+ 
+@@ -21,6 +21,8 @@ packages:
+         optional: true
+       gamma:
+         optional: true
++      some-peer:
++        optional: true
+ 
+ snapshots:
+ 
