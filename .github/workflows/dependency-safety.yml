@@ -3073,12 +3073,29 @@ jobs:
           done <<< "$(printf '%s' "$DIFF" | diff_touches_lockfile 2>/dev/null | grep -E '(^|/)pyproject\.toml$' || true)"
           # --- END pyproject head fetch ---
 
+          # --- BEGIN npm head fetch ---
+          # npm_bump_extract keeps package ownership across a hunk boundary only
+          # when the PR-head copy of the lockfile proves no other package starts
+          # in between: gh pr diff has only 3 context lines, so git can split one
+          # entry across hunks. A failed fetch leaves the file absent, so that
+          # lockfile falls back to fail-closed parsing.
+          NPM_HEAD_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/npm-head.XXXXXX")
+          while IFS= read -r npm_lock_path; do
+            [ -z "$npm_lock_path" ] && continue
+            mkdir -p "$NPM_HEAD_DIR/$(dirname "$npm_lock_path")"
+            gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/${GH_REPO}/contents/${npm_lock_path}?ref=${HEAD_SHA}" \
+              > "$NPM_HEAD_DIR/$npm_lock_path" 2>/dev/null \
+              || rm -f "$NPM_HEAD_DIR/$npm_lock_path"
+          done <<< "$(printf '%s' "$DIFF" | diff_touches_lockfile 2>/dev/null | grep -E '(^|/)pnpm-lock\.yaml$' || true)"
+          # --- END npm head fetch ---
+
           # --- Extract dependencies via standalone script (Task 8) ---
           # Layer 1: extract deps from supported file shapes.
           # --- BEGIN npm composition ---
           EXTRACTED=$(echo "$DIFF" | extract_deps)
           PYPROJECT_DEPS=$(printf '%s' "$DIFF" | pyproject_bump_extract --mode=deps --head-dir="$PYPROJECT_HEAD_DIR" 2>/dev/null || true)
-          NPM_DEPS_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deps 2>/dev/null || true)
+          NPM_DEPS_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deps --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           DEPS_TSV=$(printf '%s\n%s\n%s\n' "$EXTRACTED" "$PYPROJECT_DEPS" "$NPM_DEPS_TSV" | sed '/^$/d' | sort -u)
 
           # --- Compute touched paths and unsupported subset ONCE, up front. ---
@@ -3097,7 +3114,7 @@ jobs:
           # workflow command. The first reason goes in the PR comment as inline code
           # with backticks removed, which keeps PR-supplied text inert.
           npm_reasons_file=$(mktemp "${RUNNER_TEMP:-/tmp}/npm-reasons.XXXXXX")
-          CLEARED_NPM=$(printf '%s' "$DIFF" | npm_bump_extract --mode=cleared-paths 2>"$npm_reasons_file" || true)
+          CLEARED_NPM=$(printf '%s' "$DIFF" | npm_bump_extract --mode=cleared-paths --head-dir="$NPM_HEAD_DIR" 2>"$npm_reasons_file" || true)
           NPM_REJECTION=""
           # The first diagnostic before display formatting, for the Layer 3 guard
           # to match a touched path against. Never printed: it is PR-supplied text.
@@ -3545,7 +3562,7 @@ jobs:
           # signal means the sweep was incomplete and must fail closed rather
           # than report a partial result as complete.
           TIER2_SECTION=""
-          TIER2_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=lockfile-entries 2>/dev/null || true)
+          TIER2_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=lockfile-entries --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           # `printf '%s\n'`, not `printf '%s'`: command substitution strips the
           # trailing newline, and `wc -l` counts newlines. Without the added
           # terminator every count is short by one — a single-entry sweep
@@ -3712,7 +3729,7 @@ jobs:
           # names come from the PR's lockfile, so backticks are removed to keep them
           # inside their inline code.
           DEPRECATED_SECTION=""
-          DEPRECATED_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deprecated 2>/dev/null || true)
+          DEPRECATED_TSV=$(printf '%s' "$DIFF" | npm_bump_extract --mode=deprecated --head-dir="$NPM_HEAD_DIR" 2>/dev/null || true)
           if [ -n "$DEPRECATED_TSV" ]; then
             DEPRECATED_LIST=$(printf '%s\n' "$DEPRECATED_TSV" | awk -F'\t' '$1 != "" { gsub(/`/, "", $1); gsub(/`/, "", $2); printf "- `%s@%s`\n", $1, $2 }')
             DEPRECATED_HIDDEN=$(printf '%s\n' "$DEPRECATED_TSV" | awk -F'\t' '$1 == "" { print $2 }')

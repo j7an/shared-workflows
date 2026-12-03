@@ -56,6 +56,15 @@ input_default() {
   done
 }
 
+@test "every npm_bump_extract call passes the head lockfile directory" {
+  local wf=.github/workflows/dependency-safety.yml
+  local calls with_head
+  calls=$(grep -c 'npm_bump_extract --mode=' "$wf")
+  with_head=$(grep -c 'npm_bump_extract --mode=[a-z-]* --head-dir="\$NPM_HEAD_DIR"' "$wf")
+  [ "$calls" -gt 0 ]
+  [ "$calls" -eq "$with_head" ]
+}
+
 @test "the comment body includes the deprecated section" {
   run grep -q '"\$DEPRECATED_SECTION" \\' .github/workflows/dependency-safety.yml
   [ "$status" -eq 0 ]
