@@ -392,6 +392,22 @@ with_head_blob() {
   ! grep -qx 'pnpm-lock.yaml' <<< "$output"
 }
 
+@test "--head-dir: a commented package key in context ends proof on both sides" {
+  local d="$BATS_TEST_TMPDIR" change
+  for change in added removed; do
+    # The next package starts in the first hunk, before the unchanged gap.
+    sed 's/^    engines: .*/  example@1.0.0: # compatibility note/' \
+      "$NBX/head/split-$change/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+    sed 's/^     engines: .*/   example@1.0.0: # compatibility note/' \
+      "$NBX/lock-split-$change.diff" > "$d/body.diff"
+    with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/commented.diff"
+    run_head cleared-paths "$d/commented.diff" "$d"
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"$SPLIT_REASON"*"google-auth-library:"* ]] || return 1
+    ! grep -qx 'pnpm-lock.yaml' <<< "$output" || return 1
+  done
+}
+
 @test "--head-dir: a diff anchor that does not match the head file is still rejected" {
   # Head file and index id stay fixed, so the identity check passes; only the
   # anchor comparison can reject. Each anchor is varied on its own.

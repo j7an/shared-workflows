@@ -453,6 +453,7 @@ pass1_lock() {
   # that evidence across a verified boundary and are cleared independently.
   local old_proven=0 new_proven=0
   local tier2_new_owner=""
+  local shallow_context_re='^ {1,4}[^ #]'
   local hunk_range_re='^@@ -[0-9]+(,[0-9]+)? \+([0-9]+)(,([0-9]+))? @@($|[[:space:]])'
   local head_index="" head_blob="" head_file
   local seen_hunk=0 hunk_start="" hunk_count="" last_body_line="" hunk_has_cr=0
@@ -669,6 +670,12 @@ pass1_lock() {
           fi
         fi
         continue
+      fi
+      # After the diff marker, fewer than four spaces can introduce a
+      # package or section. An unrecognized key (e.g. one with a trailing
+      # comment) ends the proof that later metadata has the same owner.
+      if [[ "$line" =~ $shallow_context_re ]]; then
+        old_proven=0; new_proven=0
       fi
       # A deprecated: line does not move the tarball, so it is exempt under any
       # key. Safe because a changed resolution is its own changed line, which

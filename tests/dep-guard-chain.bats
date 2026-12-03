@@ -311,6 +311,7 @@ run_npm_chain_status() {
   local diff
   diff=$(printf '%s\n' \
     'diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml' '--- a/pnpm-lock.yaml' '+++ b/pnpm-lock.yaml' \
+    'diff --git a/examples/C#/pnpm-lock.yaml b/examples/C#/pnpm-lock.yaml' '--- a/examples/C#/pnpm-lock.yaml' '+++ b/examples/C#/pnpm-lock.yaml' \
     'diff --git a/sub/pnpm-lock.yaml b/sub/pnpm-lock.yaml' '--- a/sub/pnpm-lock.yaml' '+++ b/sub/pnpm-lock.yaml' \
     'diff --git a/package-lock.json b/package-lock.json' '--- a/package-lock.json' '+++ b/package-lock.json' \
     'diff --git a/pyproject.toml b/pyproject.toml' '--- a/pyproject.toml' '+++ b/pyproject.toml')
@@ -321,6 +322,7 @@ run_npm_chain_status() {
       printf '%s\n' \"\$*\" >> '$BATS_TEST_TMPDIR/requests'
       case \"\$*\" in
         *'repos/o/r/contents/pnpm-lock.yaml?ref=abc123') echo 'HEAD CONTENT' ;;
+        *'repos/o/r/contents/examples/C%23/pnpm-lock.yaml?ref=abc123') echo 'NESTED CONTENT' ;;
         *) return 1 ;;
       esac
     }
@@ -328,13 +330,17 @@ run_npm_chain_status() {
     DIFF='$diff'
     $block
     cat \"\$NPM_HEAD_DIR/pnpm-lock.yaml\"
+    cat \"\$NPM_HEAD_DIR/examples/C#/pnpm-lock.yaml\"
     [ ! -e \"\$NPM_HEAD_DIR/sub/pnpm-lock.yaml\" ] && echo 'SUB ABSENT'
     [ ! -e \"\$NPM_HEAD_DIR/package-lock.json\" ] && echo 'NPM LOCK ABSENT'
     [ ! -e \"\$NPM_HEAD_DIR/pyproject.toml\" ] && echo 'PYPROJECT ABSENT'
     cat '$BATS_TEST_TMPDIR/requests'
   "
   [ "$status" -eq 0 ]
-  [ "$output" = "$(printf 'HEAD CONTENT\nSUB ABSENT\nNPM LOCK ABSENT\nPYPROJECT ABSENT\napi -H Accept: application/vnd.github.raw repos/o/r/contents/pnpm-lock.yaml?ref=abc123\napi -H Accept: application/vnd.github.raw repos/o/r/contents/sub/pnpm-lock.yaml?ref=abc123')" ]
+  [ "$output" = "$(printf '%s\n' 'HEAD CONTENT' 'NESTED CONTENT' 'SUB ABSENT' 'NPM LOCK ABSENT' 'PYPROJECT ABSENT' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/examples/C%23/pnpm-lock.yaml?ref=abc123' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/pnpm-lock.yaml?ref=abc123' \
+    'api -H Accept: application/vnd.github.raw repos/o/r/contents/sub/pnpm-lock.yaml?ref=abc123')" ]
 }
 
 @test "chain: split pnpm entry clears with the head lockfile" {
