@@ -392,6 +392,37 @@ with_head_blob() {
   ! grep -qx 'pnpm-lock.yaml' <<< "$output"
 }
 
+@test "a context package key resets both sides after a version bump" {
+  local d="$BATS_TEST_TMPDIR" diff invocation
+  local args=(--mode=cleared-paths)
+  mkdir "$d/base" "$d/head"
+  cat > "$d/base/pnpm-lock.yaml" <<'LOCK'
+lockfileVersion: '9.0'
+
+packages:
+
+  aaa@1.0.0:
+    resolution: {integrity: sha512-AAA}
+
+  bbb@2.0.0:
+    resolution: {integrity: sha512-BBB}
+LOCK
+  sed -e 's/aaa@1\.0\.0:/aaa@1.1.0:/' -e 's/sha512-AAA/sha512-CCC/' \
+      -e 's/{integrity: sha512-BBB}/{ integrity: sha512-BBB }/' "$d/base/pnpm-lock.yaml" > "$d/head/pnpm-lock.yaml"
+  run git -C "$d" diff --no-index --no-color -U3 -- base/pnpm-lock.yaml head/pnpm-lock.yaml
+  [ "$status" -eq 1 ] || return 1
+  diff="$output"
+  for invocation in default with-head; do
+    if [ "$invocation" = with-head ]; then args+=("--head-dir=$d"); fi
+    run --separate-stderr bash scripts/npm-bump-extract.sh "${args[@]}" <<< "$diff"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: -    resolution: {integrity: sha512-BBB}" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: +    resolution: { integrity: sha512-BBB }" ]] || return 1
+  done
+}
+
 @test "--head-dir: a commented package key in context ends proof on both sides" {
   local d="$BATS_TEST_TMPDIR" change
   for change in added removed; do
@@ -533,6 +564,26 @@ with_head_blob() {
   ! grep -qx 'pnpm-lock.yaml' <<< "$output"
 }
 
+@test "--head-dir: a context CR in the second hunk clears restored proof" {
+  local d="$BATS_TEST_TMPDIR" change marker
+  # gamma is inside hunk 2, after its first anchor and before the changed lines.
+  for change in added removed; do
+    sed $'s/ gamma:$/ gamma:\r      # note/' "$NBX/head/split-$change/pnpm-lock.yaml" > "$d/pnpm-lock.yaml"
+    sed $'s/ gamma:$/ gamma:\r      # note/' "$NBX/lock-split-$change.diff" > "$d/body.diff"
+    with_head_blob "$d/body.diff" "$d/pnpm-lock.yaml" > "$d/cr.diff"
+    run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d" < "$d/cr.diff"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    case "$change" in
+      added) marker=+ ;;
+      removed) marker=- ;;
+    esac
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: ${marker}      google-auth-library:" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: ${marker}        optional: true" ]] || return 1
+  done
+}
+
 @test "--head-dir: a restored flag does not survive a later sectionless header" {
   # Hunk 2 is a proven carry-over. Hunk 3's header names no section and its
   # gap hides bbb's key: the flag restored for hunk 2 must not reach hunk 3.
@@ -583,24 +634,25 @@ with_head_blob() {
   [ "$output" = "$(printf '\t1')" ]
 }
 
-@test "--head-dir: flags do not carry from one lockfile into the next" {
-  # File 1 holds only the key-change hunk; file 2 (sub/) holds only the
-  # metadata hunk. Both head files are identical and file 2 reuses the
-  # fixture's index line, so its identity and anchors match: only per-file
-  # tracking stops the carry-over.
-  local d="$BATS_TEST_TMPDIR/two"
+@test "--head-dir: each lockfile verifies its own head before carrying proof" {
+  local d="$BATS_TEST_TMPDIR"
   mkdir -p "$d/head/sub"
   cp "$NBX/head/split-added/pnpm-lock.yaml" "$d/head/pnpm-lock.yaml"
-  cp "$NBX/head/split-added/pnpm-lock.yaml" "$d/head/sub/pnpm-lock.yaml"
-  awk '/^@@/{n++} n<2' "$NBX/lock-split-added.diff" > "$d/two.diff"
-  {
-    printf '%s\n' 'diff --git a/sub/pnpm-lock.yaml b/sub/pnpm-lock.yaml'
-    grep '^index ' "$NBX/lock-split-added.diff"
-    printf '%s\n' '--- a/sub/pnpm-lock.yaml' '+++ b/sub/pnpm-lock.yaml'
-    awk '/^@@/{n++} n>=2' "$NBX/lock-split-added.diff"
-  } >> "$d/two.diff"
-  run_head cleared-paths "$d/two.diff" "$d/head"
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"$SPLIT_REASON"* ]]
-  ! grep -qx 'sub/pnpm-lock.yaml' <<< "$output"
+  cp "$NBX/head/split-removed/pnpm-lock.yaml" "$d/head/sub/pnpm-lock.yaml"
+  cp "$NBX/lock-split-added.diff" "$d/two.diff"
+  sed 's|/pnpm-lock.yaml|/sub/pnpm-lock.yaml|g' "$NBX/lock-split-removed.diff" >> "$d/two.diff"
+
+  # Both files have two hunks and distinct expected blobs. The root file
+  # populates the hash cache before the parser reaches the nested file.
+  run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d/head" < "$d/two.diff"
+  [ "$status" -eq 0 ] || return 1
+  [ -z "$stderr" ] || return 1
+  grep -Fxq 'sub/pnpm-lock.yaml' <<< "$output" || return 1
+
+  # Only the nested file's identity changes. Its anchors and gap still match.
+  printf '\n# stale copy\n' >> "$d/head/sub/pnpm-lock.yaml"
+  run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d/head" < "$d/two.diff"
+  [ "$status" -eq 0 ] || return 1
+  [ -z "$output" ] || return 1
+  [[ "$stderr" == *"sub/pnpm-lock.yaml: $SPLIT_REASON"* ]] || return 1
 }
