@@ -408,6 +408,33 @@ with_head_blob() {
   done
 }
 
+@test "--head-dir: an edited annotated package key ends proof only on its side" {
+  local d="$BATS_TEST_TMPDIR" key='  example@1.0.0: # compatibility note'
+  local side marker value
+  mkdir "$d/base" "$d/head"
+  sed '/^snapshots:/,$d' "$NBX/head/split-added/pnpm-lock.yaml" > "$d/packages"
+  for side in base head; do
+    sed 's/openai@7\.59\.0:/openai@7.19.0:/' "$d/packages" > "$d/base/pnpm-lock.yaml"
+    cp "$d/packages" "$d/head/pnpm-lock.yaml"
+    # Only one side starts a new package. On the other, dev belongs to openai.
+    printf '%s\n' "$key" >> "$d/$side/pnpm-lock.yaml"
+    printf '\n    dev: true\n' >> "$d/base/pnpm-lock.yaml"
+    printf '\n    dev: false\n' >> "$d/head/pnpm-lock.yaml"
+    run git -C "$d" diff --no-index --no-color -U3 -- base/pnpm-lock.yaml head/pnpm-lock.yaml
+    [ "$status" -eq 1 ] || return 1
+    run --separate-stderr bash scripts/npm-bump-extract.sh --mode=cleared-paths "--head-dir=$d" <<< "$output"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+    case "$side" in
+      base) marker=-; value=true ;;
+      head) marker=+; value=false ;;
+    esac
+    [ "${#stderr_lines[@]}" -eq 2 ] || return 1
+    [[ "${stderr_lines[0]}" == *"$SPLIT_REASON: $marker$key" ]] || return 1
+    [[ "${stderr_lines[1]}" == *"$SPLIT_REASON: ${marker}    dev: $value" ]] || return 1
+  done
+}
+
 @test "--head-dir: a diff anchor that does not match the head file is still rejected" {
   # Head file and index id stay fixed, so the identity check passes; only the
   # anchor comparison can reject. Each anchor is varied on its own.
