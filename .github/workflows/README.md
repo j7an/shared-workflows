@@ -290,8 +290,9 @@ whose author is not `dependabot[bot]`. This is a status-only companion for
 repos whose real `dependency-safety.yml` scanner caller is gated to
 Dependabot-only.
 
-The reusable workflow is `workflow_call`-only. The consumer keeps the trusted
-`pull_request_target` trigger in a tiny local wrapper. See the complete
+The reusable workflow is `workflow_call`-only. The consumer keeps a
+`pull_request` trigger in a tiny local wrapper. Fork PRs are not supported:
+their read-only token cannot post the status. See the complete
 [scanner and non-bot-gate pair](../../README.md#fork-prs-and-the-required-gate).
 
 The wrapper must not check out code, pass `secrets: inherit`, install
