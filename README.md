@@ -618,8 +618,10 @@ setup.
 `dependency-safety-non-bot-gate.yml`, change the trigger to `pull_request` and
 remove the `# zizmor: ignore[dangerous-triggers]` comment. The reusable
 workflow needs no version bump for this. If you created an Actions policy to
-allow `pull_request_target` for the wrapper, delete it. If you used the
-fork-only gate (`fork-pr-gate.yml`), delete that workflow.
+allow `pull_request_target` for the wrapper, you must delete it: a policy that
+allows only that event blocks `pull_request`, and the wrapper ends in
+`startup_failure`. If you used the fork-only gate (`fork-pr-gate.yml`), delete
+that workflow.
 
 [fork-perms]: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#changing-the-permissions-in-a-forked-repository
 [prt-default]: https://gh.io/securely-using-pull_request_target#default-policy-for-pull_request_target
