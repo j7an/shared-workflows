@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # non-bot-gate-runtime.bats - execute the reusable non-bot gate run block
-# against a stubbed gh CLI. The trusted pull_request_target path must fail
-# loud on every gh error; it has no 403 soft-fail path.
+# against a stubbed gh CLI. The gate must fail loud on every gh error; it
+# has no 403 soft-fail path.
 
 YAML=".github/workflows/dependency-safety-non-bot-gate.yml"
 
@@ -66,7 +66,8 @@ run_gate_block() {
   write_gh_stub "" 0
   run_gate_block
   [ "$status" -ne 0 ]
-  [[ "$output" == *"::error::dependency-safety non-bot gate requires a pull_request_target caller"* ]]
+  # Exact text is the contract: consumers see this line in the run log.
+  [[ "$output" == *"::error::dependency-safety non-bot gate requires a pull_request caller"* ]] || return 1
   [ ! -s "$TEST_TMP/gh_args" ]
 }
 

@@ -576,7 +576,7 @@ jobs:
 name: Dependency Safety Non-Bot Gate
 
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] status-only path; never checks out or runs PR code
+  pull_request:
     types: [opened, synchronize, reopened]
     branches: [main]  # include every branch where dependency-safety / gate is required
 
@@ -593,66 +593,38 @@ jobs:
     uses: j7an/shared-workflows/.github/workflows/dependency-safety-non-bot-gate.yml@v4
 ```
 
-This non-bot gate is the companion to a Dependabot-gated scanner caller. If
-your scanner caller runs ungated, use the fork-only pattern below instead. Do
-not mix a Dependabot-gated scanner with a fork-only gate: same-repo human PRs
-would have no writer for the required status. The non-bot wrapper's `branches:`
-filter must cover every branch where a ruleset or branch protection rule
-requires `dependency-safety / gate`.
+This non-bot gate is the companion to a Dependabot-gated scanner caller. The
+wrapper's `branches:` filter must cover every branch where a ruleset or branch
+protection rule requires `dependency-safety / gate`. Do not add
+`secrets: inherit` to the wrapper: the reusable workflow uses only the
+automatic `github.token` and requests only `statuses: write`.
 
-**Why the wrapper is safe:** `pull_request_target` runs in your repo's context
-with a write token, which is exactly what is needed to post the status, and it
-is safe here only because the wrapper delegates to a status-only reusable
-workflow. The reusable workflow performs no checkout, uses no third-party
-actions, runs no dependency install/build/test, executes no PR-authored files,
-requests only `statuses: write`, uses only the automatic `github.token`, and
-passes PR-derived values into shell through `env:`. Do not add
-`secrets: inherit` to the non-bot gate wrapper.
+**Alternative: ungated scanner.** If your scanner caller runs on every
+`pull_request`, same-repo non-bot PRs are handled by the scanner's own
+pass-through branch, and no companion workflow is needed.
 
-**Alternative: ungated scanner plus fork-only gate.** If your scanner caller
-runs on every `pull_request`, same-repo non-bot PRs are handled by the scanner's
-own pass-through branch. In that architecture, add only a fork companion:
+**Fork PRs are not supported.** External fork PRs get a read-only
+`GITHUB_TOKEN` under `pull_request` by default, even when the caller declares
+`statuses: write`, unless a repo admin enables **Send write tokens to workflows
+from pull requests** ([docs][fork-perms]). Neither shape can post the status for
+them: the non-bot gate fails, and the ungated scanner logs a notice and stays
+green. Where the status is required, a fork PR cannot merge until a maintainer
+intervenes. Earlier versions of this section covered forks with a
+`pull_request_target` wrapper; GitHub now blocks that trigger on public
+repositories by default ([docs][prt-default]), so it is no longer a documented
+setup.
 
-```yaml
-# .github/workflows/fork-pr-gate.yml
-name: Fork PR dependency-safety gate
-on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-permissions:
-  statuses: write
-jobs:
-  gate:
-    # cross-repo fork PRs only; same-repo PRs are handled by the scanner workflow
-    if: github.event.pull_request.head.repo.id != github.event.pull_request.base.repo.id
-    runs-on: ubuntu-latest
-    steps:
-      - name: Post neutral gate status
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh api "repos/${GH_REPO}/statuses/${HEAD_SHA}" \
-            -f state="success" \
-            -f context="dependency-safety / gate" \
-            -f description="Fork PR: dependency-safety scan not run; human review required" \
-            -f target_url="${RUN_URL}"
-```
-
-External fork PRs get a read-only `GITHUB_TOKEN` under `pull_request` by
-default, even when the caller declares `statuses: write`, unless a repo admin
-enables **Send write tokens to workflows from pull requests** ([docs][fork-perms]).
-The trusted `pull_request_target` wrapper closes that required-status gap
-without running untrusted PR code.
-
-If you run [Zizmor](#security-analysis-zizmor), it will flag the wrapper's
-`pull_request_target` trigger. That finding is expected for this constrained,
-status-only pattern; verify the no-checkout, no-PR-code, `statuses: write`-only
-envelope instead of suppressing the architectural review.
+**Migrating from the `pull_request_target` wrapper.** In your local
+`dependency-safety-non-bot-gate.yml`, change the trigger to `pull_request` and
+remove the `# zizmor: ignore[dangerous-triggers]` comment. The reusable
+workflow needs no version bump for this. If you created an Actions policy to
+allow `pull_request_target` for the wrapper, you must delete it: a policy that
+allows only that event blocks `pull_request`, and the wrapper ends in
+`startup_failure`. If you used the fork-only gate (`fork-pr-gate.yml`), delete
+that workflow.
 
 [fork-perms]: https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#changing-the-permissions-in-a-forked-repository
+[prt-default]: https://gh.io/securely-using-pull_request_target#default-policy-for-pull_request_target
 
 ## v2 → v3 migration
 

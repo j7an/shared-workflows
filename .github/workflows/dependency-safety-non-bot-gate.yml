@@ -24,7 +24,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ -z "${HEAD_SHA:-}" ]; then
-            echo "::error::dependency-safety non-bot gate requires a pull_request_target caller"
+            echo "::error::dependency-safety non-bot gate requires a pull_request caller"
             exit 1
           fi
 
