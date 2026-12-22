@@ -491,8 +491,8 @@ run_dep_routing() {
 # The `tier-2 sweep` block computes TIER2_TSV and TIER2_COUNT itself, from
 # $DIFF via npm_bump_extract, so those are OUTPUTS and are not seeded here
 # either. The block's free inputs are $DIFF, the npm_bump_extract shim, the two
-# offline fixture seams, and the four accumulators the surrounding step owns
-# (OSV_TOTAL, SCAN_ERROR_COUNT, HAS_ERROR, TIER2_SECTION).
+# offline fixture seams, and the five accumulators the surrounding step owns
+# (OSV_TOTAL, SCAN_ERROR_COUNT, HAS_ERROR, SCAN_RESULTS, TIER2_SECTION).
 #
 # BOTH seams are always set so NO case can reach the network: OSV_BATCH_FIXTURE
 # covers the querybatch POST, OSV_DETAIL_FIXTURE_DIR covers the per-advisory
@@ -517,11 +517,13 @@ run_sweep() {
     OSV_TOTAL=0
     SCAN_ERROR_COUNT=0
     HAS_ERROR=false
+    SCAN_RESULTS=''
     TIER2_SECTION=''
     $block
     printf 'ERRC=%s HAS_ERROR=%s OSV_TOTAL=%s TIER2_COUNT=%s\n' \\
       \"\$SCAN_ERROR_COUNT\" \"\$HAS_ERROR\" \"\$OSV_TOTAL\" \"\$TIER2_COUNT\"
     printf 'SECTION<<%s>>\n' \"\$TIER2_SECTION\"
+    printf 'ROWS<<%s>>\n' \"\$SCAN_RESULTS\"
   "
 }
 
@@ -547,14 +549,16 @@ run_sweep() {
   [[ "$output" == *"2 new package version(s)"* ]] || return 1
 }
 
-@test "tier-2 advisory raises OSV_TOTAL and reaches the rendered section" {
+@test "tier-2 advisory raises OSV_TOTAL and is listed in the Results rows" {
   run_sweep '{"results":[{"vulns":[{"id":"GHSA-aaaa","modified":"2026-01-01T00:00:00Z"}]}]}'
   [ "$status" -eq 0 ]
   [[ "$output" == *"OSV_TOTAL=1"* ]] || return 1
   [[ "$output" == *"ERRC=0"* ]] || return 1
-  [[ "$output" == *"GHSA-aaaa"* ]] || return 1
   # The advisory row must name the package the hit index maps back to.
-  [[ "$output" == *"minimist"* ]] || return 1
+  [[ "$output" == *"ROWS<<| GHSA-aaaa | HIGH | test advisory | OSV (lockfile: \`minimist@"* ]] || return 1
+  # The sweep section points at Results instead of repeating the row.
+  [[ "$output" == *"advisories are listed in Results above."* ]] || return 1
+  [ "$(grep -c 'GHSA-aaaa' <<< "$output")" -eq 1 ]
   # OSV_TOTAL feeds TOTAL -> ADVISORY_COUNT, which is what suppresses auto-merge.
   # That link is deliberately NOT asserted here: the verdict call sits outside
   # the `tier-2 sweep` sentinel, and tests/safety-verdict.bats already owns
@@ -580,7 +584,7 @@ run_sweep() {
     DIFF=\$(cat '$NPMFX/real-lockfile-only.diff')
     OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/does-not-exist.json'
     OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/details'
-    OSV_TOTAL=0; SCAN_ERROR_COUNT=0; HAS_ERROR=false; TIER2_SECTION=''
+    OSV_TOTAL=0; SCAN_ERROR_COUNT=0; HAS_ERROR=false; SCAN_RESULTS=''; TIER2_SECTION=''
     $block
     printf 'ERRC=%s HAS_ERROR=%s\n' \"\$SCAN_ERROR_COUNT\" \"\$HAS_ERROR\"
   "
@@ -649,7 +653,7 @@ run_sweep() {
     DIFF=\$(cat '$NPMFX/real-lockfile-only.diff')
     OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/batch.json'
     OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/d2'
-    OSV_TOTAL=0; SCAN_ERROR_COUNT=0; HAS_ERROR=false; TIER2_SECTION=''
+    OSV_TOTAL=0; SCAN_ERROR_COUNT=0; HAS_ERROR=false; SCAN_RESULTS=''; TIER2_SECTION=''
     $block
     printf 'ERRC=%s OSV_TOTAL=%s\n' \"\$SCAN_ERROR_COUNT\" \"\$OSV_TOTAL\"
   "
@@ -1271,6 +1275,94 @@ run_results_summary() {
   [[ "$output" == *"HEADER<<<Scan incomplete — manual review required.>>>"* ]] || return 1
   [[ "$output" == *"Results cover the extracted packages only."* ]] || return 1
   [[ "$output" == *"> Also: 2 advisory/ies were found in the scanned subset — see table above."* ]] || return 1
+}
+
+# --- sweep advisories in the Results table (issue #228) ----------------------
+#
+# Runs the real `tier-2 sweep` block, then the real `results summary` block, so
+# the count and the rows both come from the workflow.
+#
+# $1 = batch JSON, $2 = gate outcome, $3 = newline-terminated rows from the
+# direct scan (each one counts as one GHSA advisory), $4 = fixture diff (default: one lockfile entry).
+run_sweep_results() {
+  local batch_json="$1" outcome="$2" direct_rows="${3:-}"
+  local fixture="${4:-$NPMFX/real-lockfile-only.diff}"
+  local guard=false safety_error=false age=false
+  case "$outcome" in
+    advisories) ;;
+    blocking-age) age=true ;;
+    guard) guard=true; safety_error=true ;;
+    scan-error) safety_error=true ;;
+    *) echo "unknown outcome: $outcome" >&2; return 1 ;;
+  esac
+  local sweep results
+  sweep=$(extract_named_block "$WF" "tier-2 sweep")
+  results=$(extract_named_block "$WF" "results summary")
+  [ -n "$sweep" ] && [ -n "$results" ] || return 1
+  printf '%s' "$batch_json" > "$BATS_TEST_TMPDIR/batch.json"
+  mkdir -p "$BATS_TEST_TMPDIR/details"
+  printf '{"id":"GHSA-aaaa","summary":"test advisory","database_specific":{"severity":"HIGH"}}' \
+    > "$BATS_TEST_TMPDIR/details/GHSA-aaaa.json"
+  DIRECT_ROWS="$direct_rows" run bash -c "
+    set -uo pipefail
+    npm_bump_extract() { bash scripts/npm-bump-extract.sh \"\$@\"; }
+    NPM_HEAD_DIR=''
+    DIFF=\$(cat '$fixture')
+    OSV_BATCH_FIXTURE='$BATS_TEST_TMPDIR/batch.json'
+    OSV_DETAIL_FIXTURE_DIR='$BATS_TEST_TMPDIR/details'
+    OSV_TOTAL=0 SCAN_ERROR_COUNT=0 HAS_ERROR=false
+    SCAN_RESULTS=\"\$DIRECT_ROWS\"
+    GHSA_TOTAL=\$(printf '%s' \"\$SCAN_RESULTS\" | wc -l | tr -d ' ')
+    $sweep
+    TOTAL=\$((GHSA_TOTAL + OSV_TOTAL))
+    GUARD_TRIGGERED=$guard HAS_SAFETY_ERROR=$safety_error HAS_AGE_VIOLATION=$age
+    AGE_ONLY_COUNT=1 SUPPLY_RISK_COUNT=0 MINIMUM_RELEASE_AGE_DAYS=7
+    RELEASE_AGE_POLICY=blocking AUTO_MERGE_OK=false
+    IMAGE_COUNT=0 IMAGE_FIXABLE_INTRODUCED_COUNT=0 IMAGE_COMPARE_ERROR_COUNT=0
+    NO_PACKAGE_SCAN=false TIER1_SCANNED=true
+    $results
+    printf 'TOTAL=%s\nFOOTER<<<%s>>>\nTABLE<<<%s>>>\nSECTION<<<%s>>>\n' \
+      \"\$TOTAL\" \"\$RESULTS_FOOTER\" \"\$RESULTS_TABLE\" \"\$TIER2_SECTION\"
+  "
+}
+
+# The Results table alone, so a match elsewhere in the output cannot pass a test.
+results_table() { printf '%s\n' "$output" | sed -n '/^TABLE<<</,/>>>$/p'; }
+
+SWEEP_HIT='{"results":[{"vulns":[{"id":"GHSA-aaaa"}]}]}'
+
+@test "results summary: sweep-only advisory is listed in the table for every gate outcome" {
+  local outcome
+  for outcome in advisories blocking-age guard; do
+    run_sweep_results "$SWEEP_HIT" "$outcome"
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"TOTAL=1"* ]] || return 1
+    [[ "$(results_table)" == *"| GHSA-aaaa | HIGH | test advisory | OSV (lockfile: \`minimist@"* ]] \
+      || { echo "$outcome: $output"; return 1; }
+  done
+}
+
+@test "results summary: direct and sweep advisories are both listed for every gate outcome" {
+  local outcome
+  for outcome in advisories blocking-age guard; do
+    run_sweep_results "$SWEEP_HIT" "$outcome" $'| GHSA-bbbb | LOW | direct advisory | GHSA |\n'
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"TOTAL=2"* ]] || return 1
+    # Whole-line match: the two rows must not run together.
+    results_table | grep -qxF '| GHSA-bbbb | LOW | direct advisory | GHSA |' \
+      || { echo "$outcome: $output"; return 1; }
+    results_table | grep -q '^| GHSA-aaaa | HIGH ' || { echo "$outcome: $output"; return 1; }
+  done
+}
+
+@test "results summary: an advisory found before the sweep failed is still listed" {
+  # GHSA-zzzz has no detail fixture, so the sweep fails after counting GHSA-aaaa.
+  run_sweep_results '{"results":[{"vulns":[{"id":"GHSA-aaaa"}]},{"vulns":[{"id":"GHSA-zzzz"}]}]}' \
+    scan-error '' "$NPMFX/lock-packages-added.diff"
+  [ "$status" -eq 0 ] || return 1
+  [[ "$output" == *"TOTAL=1"* ]] || return 1
+  [[ "$output" == *"Sweep incomplete"* ]] || return 1
+  results_table | grep -q '^| GHSA-aaaa | HIGH ' || { echo "$output"; return 1; }
 }
 
 @test "results summary: guard with no package scanned and an image beside it does not deny the image comparison" {
